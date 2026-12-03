@@ -183,7 +183,7 @@
             "zh"
         ],
         "layout": "markdown",
-        "overview_position": "last",
+        "overview_position": "first",
         "platform": "generic",
         "request_body": {
             "chat_id": "${TELEGRAM_CHAT_ID}",
