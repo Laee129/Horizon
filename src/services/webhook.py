@@ -253,6 +253,9 @@ def redact_url(url: str) -> str:
     ):
         path = "/services/<redacted>"
 
+    elif host == "api.telegram.org" and path.startswith("/bot"):
+        path = re.sub(r"(?i)(/bot)[^/]+", r"\1<redacted>", path)
+
     return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
 
 
@@ -292,7 +295,7 @@ class WebhookNotifier:
             httpx.URL(url)
         except (httpx.InvalidURL, UnsafeURLError) as e:
             raise ValueError(
-                f"Webhook URL is structurally invalid: '{url}' — {e} "
+                f"Webhook URL is structurally invalid: '{redact_url(url)}' — {e} "
                 f"(env var '{self.config.url_env}')"
             ) from e
         return url
