@@ -156,7 +156,7 @@
                 "enabled": true,
                 "name": "LWN.net",
                 "profile": "tech-news",
-                "url": "https://lwn.net/headlines/full_text?key=${LWN_KEY}"
+                  "url":"https://lwn.net/headlines/rss"
             }
         ],
         "telegram": {
