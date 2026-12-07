@@ -1,11 +1,7 @@
 name: Daily Horizon Summary
 
 on:
-  schedule:
-    # GitHub scheduled workflows use UTC. 23:07 UTC is 07:07 Asia/Shanghai;
-    # this intentionally runs early to offset the observed schedule delay.
-    - cron: '7 23 * * *'
-  workflow_dispatch:      # Allow manual trigger
+  workflow_dispatch:      # Allow manual trigger (Cloudflare Worker triggers this daily at 07:00 CST)
 
 jobs:
   daily-summary:
