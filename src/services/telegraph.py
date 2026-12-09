@@ -13,6 +13,7 @@ message is still sent (``item_telegraph_url`` stays empty).
 """
 
 import json
+import os
 import logging
 import re
 
@@ -21,8 +22,7 @@ import httpx
 logger = logging.getLogger(__name__)
 
 _TELEGRAPH_API = "https://api.telegra.ph"
-_SHORT_NAME = "Horizon"
-_AUTHOR_NAME = "Horizon"
+_SHORT_NAME = "Horizon
 
 _BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
 _LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
@@ -116,7 +116,7 @@ async def _create_account(client: httpx.AsyncClient) -> str | None:
     try:
         resp = await client.post(
             f"{_TELEGRAPH_API}/createAccount",
-            data={"short_name": _SHORT_NAME, "author_name": _AUTHOR_NAME},
+            data={"short_name": _SHORT_NAME},
             timeout=30.0,
         )
         payload = resp.json()
@@ -158,8 +158,7 @@ async def _publish_page(
             f"{_TELEGRAPH_API}/createPage",
             data={
                 "access_token": token,
-                "title": clean_title,
-                "author_name": _AUTHOR_NAME,
+                "title": clea
                 "content": json.dumps(content, ensure_ascii=False),
             },
             timeout=30.0,
@@ -193,7 +192,7 @@ async def attach_telegraph_urls(messages: list) -> list:
         return messages
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
-            token = await _create_account(client)
+            token = os.environ.get("TELEGRAPH_ACCESS_TOKEN") or await _create_account(client)
             if not token:
                 return messages
             for message in items:
