@@ -187,7 +187,7 @@
         "platform": "generic",
         "request_body": {
             "chat_id": "${TELEGRAM_CHAT_ID}",
-            "text": "#{message_title}\n\n#{summary?limit=3000&split=---}"
+            "text": "#{message_title}\n\n#{item_telegraph_url}\n\n#{summary?limit=3000&split=---}"
         },
         "url_env": "HORIZON_WEBHOOK_URL"
     }
