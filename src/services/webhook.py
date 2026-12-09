@@ -18,6 +18,7 @@ from ..models import ContentItem, WebhookConfig
 from ..ai.localization import get_labels
 from ..ai.summarizer import DailySummarizer
 from ..url_security import UnsafeURLError, safe_request, validate_http_url
+from .telegraph import attach_telegraph_urls
 
 logger = logging.getLogger(__name__)
 
@@ -478,10 +479,12 @@ class WebhookNotifier:
             "all_items": all_items_count,
             "result": "success",
             "timestamp": str(int(datetime.now(timezone.utc).timestamp())),
+            "item_telegraph_url": "",
         }
 
         if self._can_use_feishu_collapsible():
             return [
+                
                 {
                     **base_vars,
                     "message_title": get_labels(lang)["title_collapsible"].format(date=date),
@@ -802,8 +805,11 @@ class WebhookNotifier:
             lang=lang,
             summarizer=summarizer,
         )
+        # Publish each item to Telegraph so Telegram shows an Instant View card.
+        messages = await attach_telegraph_urls(messages)
         if not messages:
             self.console.print(
+            
                 f"{self.icons['webhook_skip']} Skipping {lang.upper()} webhook notification "
                 f"(filtered by webhook.languages)"
             )
