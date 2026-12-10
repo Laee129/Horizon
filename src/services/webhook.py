@@ -18,7 +18,6 @@ from ..models import ContentItem, WebhookConfig
 from ..ai.localization import get_labels
 from ..ai.summarizer import DailySummarizer
 from ..url_security import UnsafeURLError, safe_request, validate_http_url
-from .telegraph import attach_telegraph_urls
 
 logger = logging.getLogger(__name__)
 
@@ -346,6 +345,8 @@ class WebhookNotifier:
         if raw_body:
             if isinstance(raw_body, (dict, list)):
                 rendered_obj = _render(raw_body, body_variables)
+                if isinstance(rendered_obj, dict) and isinstance(rendered_obj.get("text"), str):
+                    rendered_obj["text"] = re.sub(r"\n{3,}", "\n\n", rendered_obj["text"]).strip()
                 body_content = json.dumps(rendered_obj, ensure_ascii=False)
                 content_type = "application/json"
             elif isinstance(raw_body, str) and raw_body.strip():
@@ -479,7 +480,6 @@ class WebhookNotifier:
             "all_items": all_items_count,
             "result": "success",
             "timestamp": str(int(datetime.now(timezone.utc).timestamp())),
-            "item_telegraph_url": "",
         }
 
         if self._can_use_feishu_collapsible():
@@ -534,10 +534,7 @@ class WebhookNotifier:
                     item_messages.append(
                         {
                             **base_vars,
-                            "message_title": (
-                                f"{group.name} {view_item.index}/"
-                                f"{view_item.group_count} {view_item.title}"
-                            ),
+            "message_title": "",
                             "message_kind": "item",
                             "item_index": view_item.global_index,
                             "item_count": view.item_count,
@@ -805,8 +802,6 @@ class WebhookNotifier:
             lang=lang,
             summarizer=summarizer,
         )
-        # Publish each item to Telegraph so Telegram shows an Instant View card.
-        messages = await attach_telegraph_urls(messages)
         if not messages:
             self.console.print(
             

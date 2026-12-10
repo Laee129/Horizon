@@ -280,11 +280,8 @@ class DailySummarizer:
     ) -> str:
         """Generate one item message for multi-message webhook delivery."""
         labels = get_labels(language)
-        prefix = labels["item_position"].format(index=index, total=total)
         return normalize_language(
-            prefix
-            + "\n\n"
-            + self._format_item(
+            self_._format_item(
                 item,
                 labels,
                 language,
