@@ -369,7 +369,6 @@ class WebhookNotifier:
         layout = getattr(self.config, "layout", "markdown")
         return _is_feishu_platform(platform) and layout == "collapsible"
         
-
     def _build_feishu_collapsible_overview(
         self,
         item_count: int,
