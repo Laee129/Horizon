@@ -22,7 +22,7 @@ import httpx
 logger = logging.getLogger(__name__)
 
 _TELEGRAPH_API = "https://api.telegra.ph"
-_SHORT_NAME = "Horizon
+_SHORT_NAME = "Horizon"
 
 _BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
 _LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
@@ -158,7 +158,7 @@ async def _publish_page(
             f"{_TELEGRAPH_API}/createPage",
             data={
                 "access_token": token,
-                "title": clea
+                "title": clean_title,
                 "content": json.dumps(content, ensure_ascii=False),
             },
             timeout=30.0,
