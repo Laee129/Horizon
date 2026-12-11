@@ -281,7 +281,7 @@ class DailySummarizer:
         """Generate one item message for multi-message webhook delivery."""
         labels = get_labels(language)
         return normalize_language(
-            self_._format_item(
+            self._format_item(
                 item,
                 labels,
                 language,
