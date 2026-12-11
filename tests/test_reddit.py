@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from unittest.mock import AsyncMock
@@ -460,3 +461,147 @@ def test_rss_only_fetches_comments_for_recent_identifiable_posts(entry_id, link,
             assert len(items) == (0 if date == "2029-01-01" else 1)
 
     asyncio.run(run())
+
+
+def _monid_posts_output() -> dict:
+    now = datetime.now(timezone.utc)
+    recent = now.isoformat().replace("+00:00", "Z")
+    old = (now - timedelta(days=3)).isoformat().replace("+00:00", "Z")
+    return {
+        "output": {
+            "subreddit": "LocalLLaMA",
+            "posts": [
+                {
+                    "id": "monid1",
+                    "url": "https://www.reddit.com/r/LocalLLaMA/comments/monid1/slug/",
+                    "author": {"handle": "poster1", "displayName": None},
+                    "title": "Monid hot post",
+                    "subreddit": "LocalLLaMA",
+                    "text": "monid body",
+                    "likes": 500,
+                    "comments": 42,
+                    "postedAt": recent,
+                },
+                {
+                    "id": "monid2",
+                    "url": "https://www.reddit.com/r/LocalLLaMA/comments/monid2/slug/",
+                    "author": {"handle": "poster2", "displayName": None},
+                    "title": "Too old post",
+                    "subreddit": "LocalLLaMA",
+                    "text": "old",
+                    "likes": 900,
+                    "comments": 10,
+                    "postedAt": old,
+                },
+                {
+                    "id": "monid3",
+                    "url": "https://www.reddit.com/r/LocalLLaMA/comments/monid3/slug/",
+                    "author": {"handle": "poster3", "displayName": None},
+                    "title": "Low score post",
+                    "subreddit": "LocalLLaMA",
+                    "text": None,
+                    "likes": 0,
+                    "comments": 1,
+                    "postedAt": recent,
+                },
+            ],
+        }
+    }
+
+
+def test_reddit_monid_listing_and_comments(monkeypatch):
+    monkeypatch.setenv("MONID_API_KEY", "test-key")
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert request.url.host == "api.monid.ai"
+        assert request.headers["authorization"] == "Bearer test-key"
+        payload = json.loads(request.content)
+        assert payload["provider"] == "sft"
+        assert payload["endpoint"].startswith("/free/")
+        if payload["endpoint"] == "/free/reddit/subreddit-posts":
+            assert payload["input"]["subreddit"] == "LocalLLaMA"
+            return httpx.Response(200, json=_monid_posts_output())
+        assert payload["endpoint"] == "/free/reddit/comments"
+        assert payload["input"]["post"] == (
+            "https://www.reddit.com/r/LocalLLaMA/comments/monid1/"
+        )
+        return httpx.Response(
+            200,
+            json={
+                "output": {
+                    "postId": "monid1",
+                    "comments": [
+                        {"author": "low", "text": "low comment", "likes": 1, "depth": 0},
+                        {"author": "reply", "text": "nested reply", "likes": 99, "depth": 1},
+                        {"author": "top", "text": "top comment", "likes": 50, "depth": 0},
+                    ],
+                }
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    config = _make_config(fetch_comments=2)
+    config.subreddits[0].fetch_limit = 10
+    config.subreddits[0].min_score = 60
+    scraper = RedditScraper(config, client)
+
+    items = asyncio.run(
+        scraper.fetch(datetime.now(timezone.utc) - timedelta(hours=24))
+    ).items
+    asyncio.run(client.aclose())
+
+    assert len(items) == 1
+    assert items[0].title == "Monid hot post"
+    assert items[0].author == "poster1"
+    assert items[0].metadata["score"] == 500
+    assert items[0].metadata["num_comments"] == 42
+    assert "monid body" in items[0].content
+    assert "top comment" in items[0].content
+    assert "nested reply" not in items[0].content
+    assert len(requests) == 2
+
+
+def test_reddit_monid_failure_falls_back_to_direct(monkeypatch):
+    monkeypatch.setenv("MONID_API_KEY", "test-key")
+    hosts = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if request.url.host == "api.monid.ai":
+            return httpx.Response(429, json={"error": "rate limited"})
+        return httpx.Response(200, text=_old_listing_html())
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    scraper = RedditScraper(_make_config(fetch_comments=0), client)
+
+    items = asyncio.run(
+        scraper.fetch(datetime.now(timezone.utc) - timedelta(hours=1))
+    ).items
+    asyncio.run(client.aclose())
+
+    assert hosts[0] == "api.monid.ai"
+    assert "old.reddit.com" in hosts
+    assert len(items) == 1
+    assert items[0].title == "Old HTML post"
+
+
+def test_reddit_without_monid_key_never_calls_monid(monkeypatch):
+    monkeypatch.delenv("MONID_API_KEY", raising=False)
+    hosts = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        return httpx.Response(200, text=_old_listing_html())
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    scraper = RedditScraper(_make_config(fetch_comments=0), client)
+
+    items = asyncio.run(
+        scraper.fetch(datetime.now(timezone.utc) - timedelta(hours=1))
+    ).items
+    asyncio.run(client.aclose())
+
+    assert hosts == ["old.reddit.com"]
+    assert len(items) == 1

@@ -4,6 +4,7 @@ import asyncio
 import calendar
 import logging
 import math
+import os
 import re
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -41,6 +42,16 @@ REDDIT_HEADERS = {
 }
 MAX_COMMENT_CONCURRENCY = 2
 
+# Monid free Reddit endpoints (https://api.monid.ai). Reddit blocks
+# datacenter IPs (e.g. GitHub Actions), so when MONID_API_KEY is set the
+# subreddit listing and comments go through Monid's /free/ endpoints first
+# and fall back to the direct old-HTML/JSON/RSS path on any failure.
+# Only /free/ endpoints are ever called; the key is read from the
+# environment and never logged.
+MONID_RUN_URL = "https://api.monid.ai/v1/run"
+MONID_PROVIDER = "sft"
+MONID_MAX_LIMIT = 25  # endpoint maximum for both posts and comments
+
 
 def _retry_after_seconds(value: Optional[str], now: Optional[datetime] = None) -> int:
     """Parse Retry-After delta-seconds or HTTP-date, defaulting to five seconds."""
@@ -74,6 +85,8 @@ class RedditScraper(BaseScraper):
         super().__init__(config.model_dump(), http_client)
         self.reddit_config = config
         self._comment_semaphore = asyncio.Semaphore(MAX_COMMENT_CONCURRENCY)
+        self._monid_api_key = os.environ.get("MONID_API_KEY", "").strip() or None
+        self._monid_semaphore = asyncio.Semaphore(MAX_COMMENT_CONCURRENCY)
 
     async def fetch(self, since: datetime) -> FetchResult:
         result = FetchResult()
@@ -93,6 +106,15 @@ class RedditScraper(BaseScraper):
     async def _fetch_subreddit(
         self, cfg: RedditSubredditConfig, since: datetime
     ) -> List[ContentItem]:
+        if self._monid_api_key:
+            monid_items = await self._fetch_subreddit_monid(cfg, since)
+            if monid_items is not None:
+                return monid_items
+            logger.warning(
+                "Monid Reddit listing failed for r/%s; falling back to direct fetch",
+                cfg.subreddit,
+            )
+
         html_items = await self._fetch_subreddit_html(cfg, since)
         if html_items:
             return html_items
@@ -131,6 +153,173 @@ class RedditScraper(BaseScraper):
             cfg.category,
             cfg.profile,
         )
+
+    async def _monid_run(self, endpoint: str, payload: dict) -> Optional[dict]:
+        """Call one Monid /free/ endpoint; return its output or None.
+
+        Any failure (network, HTTP error, malformed body) returns None so
+        callers fall back to the direct Reddit path. The API key and the
+        response body are never logged.
+        """
+        if not endpoint.startswith("/free/"):
+            logger.warning("Refusing non-free Monid endpoint %s", endpoint)
+            return None
+        try:
+            async with self._monid_semaphore:
+                response = await self.client.post(
+                    MONID_RUN_URL,
+                    json={
+                        "provider": MONID_PROVIDER,
+                        "endpoint": endpoint,
+                        "input": payload,
+                    },
+                    headers={
+                        "Authorization": f"Bearer {self._monid_api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    timeout=60.0,
+                )
+        except httpx.HTTPError as e:
+            logger.warning(
+                "Monid %s request failed: %s", endpoint, type(e).__name__
+            )
+            return None
+        if response.status_code != 200:
+            logger.warning(
+                "Monid %s returned HTTP %s", endpoint, response.status_code
+            )
+            return None
+        try:
+            output = response.json().get("output")
+        except ValueError:
+            logger.warning("Monid %s returned invalid JSON", endpoint)
+            return None
+        return output if isinstance(output, dict) else None
+
+    async def _fetch_subreddit_monid(
+        self, cfg: RedditSubredditConfig, since: datetime
+    ) -> Optional[List[ContentItem]]:
+        """Fetch a subreddit listing via Monid; None means fall back."""
+        sort = cfg.sort if cfg.sort in ("hot", "new", "top") else "hot"
+        payload: dict[str, Any] = {
+            "subreddit": cfg.subreddit,
+            "sort": sort,
+            # Ask for the endpoint maximum, then filter by age/score and
+            # cap to fetch_limit locally: the hot list mixes in older and
+            # low-score posts that the filters would otherwise starve on.
+            "limit": MONID_MAX_LIMIT,
+        }
+        if sort == "top":
+            payload["postedWithin"] = {
+                "day": "yesterday",
+                "week": "this-week",
+                "month": "this-month",
+                "year": "this-year",
+                "all": "all-time",
+            }.get(cfg.time_filter, "yesterday")
+
+        output = await self._monid_run("/free/reddit/subreddit-posts", payload)
+        if output is None:
+            return None
+
+        posts = []
+        for raw in output.get("posts") or []:
+            post = self._monid_post_to_dict(raw, cfg.subreddit)
+            if post is None:
+                continue
+            created = datetime.fromtimestamp(post["created_utc"], tz=timezone.utc)
+            if created < since or post["score"] < cfg.min_score:
+                continue
+            posts.append(post)
+        posts.sort(key=lambda p: p["score"], reverse=True)
+        posts = posts[: cfg.fetch_limit]
+        logger.info(
+            "Monid Reddit r/%s: %d posts kept after age/score filter",
+            cfg.subreddit,
+            len(posts),
+        )
+        return await self._process_posts(
+            posts,
+            since,
+            "subreddit-monid",
+            cfg.subreddit,
+            cfg.min_score,
+            cfg.category,
+            cfg.profile,
+        )
+
+    @staticmethod
+    def _monid_post_to_dict(raw: Any, subreddit: str) -> Optional[dict]:
+        if not isinstance(raw, dict):
+            return None
+        post_id = str(raw.get("id") or "")
+        title = str(raw.get("title") or "")
+        if not post_id or not title:
+            return None
+        try:
+            created = datetime.fromisoformat(
+                str(raw.get("postedAt") or "").replace("Z", "+00:00")
+            )
+        except ValueError:
+            return None
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        author = raw.get("author")
+        handle = author.get("handle") if isinstance(author, dict) else None
+        permalink = f"/r/{subreddit}/comments/{post_id}/"
+        return {
+            "id": post_id,
+            "title": title,
+            # Monid only returns the discussion URL, never the external
+            # link target, so treat every post as a self post.
+            "is_self": True,
+            "subreddit": str(raw.get("subreddit") or subreddit),
+            "permalink": permalink,
+            "author": str(handle or "unknown"),
+            "created_utc": created.timestamp(),
+            "score": RedditScraper._parse_int(raw.get("likes"), default=0),
+            "upvote_ratio": None,
+            "num_comments": RedditScraper._parse_int(
+                raw.get("comments"), default=0
+            ),
+            "selftext": str(raw.get("text") or ""),
+            "url": f"{REDDIT_BASE}{permalink}",
+            "link_flair_text": None,
+        }
+
+    async def _fetch_comments_monid(
+        self, subreddit: str, post_id: str, fetch_limit: int
+    ) -> Optional[List[dict]]:
+        """Fetch top comments via Monid; None means fall back."""
+        output = await self._monid_run(
+            "/free/reddit/comments",
+            {
+                # The endpoint wants the short discussion URL; a slug URL
+                # or a bare id answers 404 (verified 2026-12-11).
+                "post": f"{REDDIT_BASE}/r/{subreddit}/comments/{post_id}/",
+                "limit": MONID_MAX_LIMIT,
+            },
+        )
+        if output is None:
+            return None
+        comments = []
+        for raw in output.get("comments") or []:
+            if not isinstance(raw, dict):
+                continue
+            if raw.get("depth") not in (0, None):
+                continue
+            body = str(raw.get("text") or "").strip()
+            if not body:
+                continue
+            comments.append(
+                {
+                    "author": str(raw.get("author") or "anon"),
+                    "body": body,
+                    "score": self._parse_int(raw.get("likes"), default=0),
+                }
+            )
+        comments.sort(key=lambda c: c["score"], reverse=True)
+        return comments[:fetch_limit]
 
     async def _fetch_subreddit_rss(
         self, cfg: RedditSubredditConfig, since: datetime
@@ -443,6 +632,12 @@ class RedditScraper(BaseScraper):
 
     async def _fetch_comments(self, subreddit: str, post_id: str) -> List[dict]:
         fetch_limit = self.reddit_config.fetch_comments
+        if self._monid_api_key:
+            monid_comments = await self._fetch_comments_monid(
+                subreddit, post_id, fetch_limit
+            )
+            if monid_comments:
+                return monid_comments
         html_comments = await self._fetch_comments_html(subreddit, post_id, fetch_limit)
         if html_comments:
             return html_comments
