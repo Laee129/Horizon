@@ -83,6 +83,23 @@ def _deduplication_url_key(url: str) -> tuple[str, str, str, str, Optional[int],
     )
 
 
+# Delays before retrying the topic-dedup AI call. The dedup call used to be
+# single-shot: one transient failure (e.g. a Gemini 429 while analysis calls
+# are still draining the free-tier RPM budget) skipped deduplication for the
+# whole profile group and same-event items all reached the digest.
+_TOPIC_DEDUP_RETRY_DELAYS = (5.0, 15.0)
+
+
+def _deduplication_title_key(title: str) -> str:
+    """Return a normalized title key for exact-duplicate detection.
+
+    Case, punctuation, and whitespace differences are ignored. Short or
+    generic titles return "" so they never merge on title alone.
+    """
+    normalized = "".join(ch for ch in title.casefold() if ch.isalnum())
+    return normalized if len(normalized) >= 10 else ""
+
+
 @dataclass
 class BalancedDigestResult:
     """Items and selection statistics from balanced digest filtering."""
@@ -655,6 +672,125 @@ class HorizonOrchestrator:
 
         return merged
 
+    @staticmethod
+    def _analysis_score(item: ContentItem) -> float:
+        analysis = item.processing.analysis if item.processing else None
+        return analysis.score if analysis and analysis.score is not None else float("-inf")
+
+    def _merge_duplicate_into(
+        self,
+        primary: ContentItem,
+        dup: ContentItem,
+        *,
+        primary_idx: int,
+        dup_idx: int,
+        log: bool,
+    ) -> None:
+        """Merge a duplicate's source text/comments into the primary item."""
+        # Merge the duplicate's source text before the primary's community
+        # comments so later stages still read it as source content
+        primary_parts = split_content(primary.content)
+        dup_parts = split_content(dup.content)
+        header = f"--- From {dup.source_type.value} ---"
+        main = primary_parts.main
+        if dup_parts.main and dup_parts.main not in main:
+            main = f"{main}\n\n{header}\n{dup_parts.main}" if main else f"{header}\n{dup_parts.main}"
+        comments = primary_parts.comments
+        if dup_parts.comments and dup_parts.comments not in comments:
+            labeled = f"{header}\n{dup_parts.comments}"
+            comments = f"{comments}\n\n{labeled}" if comments else labeled
+        merged = main
+        if comments:
+            merged = f"{main}\n\n{COMMENTS_MARKER}\n{comments}"
+        primary.content = merged or primary.content
+        if log:
+            self.console.print(
+                f"   [dim]dedup: keep [{primary_idx}] {primary.title}[/dim]\n"
+                f"   [dim]       drop [{dup_idx}] {dup.title}[/dim]"
+            )
+
+    def merge_exact_duplicates(
+        self,
+        items: List[ContentItem],
+        *,
+        log: bool = True,
+    ) -> List[ContentItem]:
+        """Deterministically merge items with the same URL or same title.
+
+        Runs after analysis, across requested-profile routes: the earlier
+        cross-source merge keys on the requested profile, so the same URL
+        arriving via a candidate-profile source (e.g. Telegram routed to
+        ["tech-news", "finance-news"]) and a single-profile source (e.g.
+        Hacker News "tech-news") survives as two items. Exact URL/title
+        identity does not depend on routing, so merge it here regardless.
+        The highest-scored item of each group is kept as the primary.
+        """
+        if len(items) <= 1:
+            return items
+
+        parent = list(range(len(items)))
+
+        def find(idx: int) -> int:
+            while parent[idx] != idx:
+                parent[idx] = parent[parent[idx]]
+                idx = parent[idx]
+            return idx
+
+        def union(a: int, b: int) -> None:
+            parent[find(a)] = find(b)
+
+        first_by_title: Dict[str, int] = {}
+        url_groups: Dict[tuple[object, ...], List[int]] = defaultdict(list)
+        for idx, item in enumerate(items):
+            url_key = _deduplication_url_key(str(item.url))
+            # A bare homepage URL (e.g. a status page) can front different
+            # stories; only treat specific pages as identity.
+            if url_key[5] != "/" or url_key[6]:
+                url_groups[url_key].append(idx)
+            title_key = _deduplication_title_key(item.title)
+            if title_key:
+                if title_key in first_by_title:
+                    union(idx, first_by_title[title_key])
+                else:
+                    first_by_title[title_key] = idx
+
+        for members in url_groups.values():
+            for pos, idx in enumerate(members):
+                for other in members[pos + 1:]:
+                    # Different non-empty fragments can be different
+                    # entries on one changelog page; an anchored link and
+                    # the bare page URL still describe the same entry.
+                    frag_a = urlsplit(str(items[idx].url)).fragment
+                    frag_b = urlsplit(str(items[other].url)).fragment
+                    if frag_a and frag_b and frag_a != frag_b:
+                        continue
+                    union(idx, other)
+
+        clusters: Dict[int, List[int]] = defaultdict(list)
+        for idx in range(len(items)):
+            clusters[find(idx)].append(idx)
+
+        drop_indices: set[int] = set()
+        for members in clusters.values():
+            if len(members) < 2:
+                continue
+            primary_idx = min(
+                members, key=lambda idx: (-self._analysis_score(items[idx]), idx)
+            )
+            for dup_idx in members:
+                if dup_idx == primary_idx:
+                    continue
+                self._merge_duplicate_into(
+                    items[primary_idx],
+                    items[dup_idx],
+                    primary_idx=primary_idx,
+                    dup_idx=dup_idx,
+                    log=log,
+                )
+                drop_indices.add(dup_idx)
+
+        return [item for i, item in enumerate(items) if i not in drop_indices]
+
     async def merge_topic_duplicates(
         self,
         items: List[ContentItem],
@@ -678,41 +814,57 @@ class HorizonOrchestrator:
         from .ai.prompting.deduplication import TOPIC_DEDUP_SYSTEM, TOPIC_DEDUP_USER
         from .ai.utils import parse_json_response
 
-        # Build the item list for the prompt
+        # Build the item list for the prompt. URLs are included so the model
+        # can recognize the same announcement page behind different titles.
         lines = []
         for i, item in enumerate(items):
             analysis = item.processing.analysis if item.processing else None
             tags = ", ".join(analysis.tags) if analysis and analysis.tags else "—"
             summary = analysis.summary if analysis else "—"
-            lines.append(f"[{i}] {item.title}\n    Tags: {tags}\n    Summary: {summary}")
+            lines.append(
+                f"[{i}] {item.title}\n    URL: {item.url}\n"
+                f"    Tags: {tags}\n    Summary: {summary}"
+            )
         items_text = "\n\n".join(lines)
 
-        try:
-            ai_client = self.ai_client
-            response = await ai_client.complete(
-                system=TOPIC_DEDUP_SYSTEM,
-                user=TOPIC_DEDUP_USER.format(items=items_text),
-            )
+        # Retry transient failures (rate limits, unparseable responses)
+        # instead of skipping deduplication for the whole group on the
+        # first error. Account-level failures still stop the pipeline.
+        ai_client = self.ai_client
+        duplicate_groups = None
+        last_error: Optional[Exception] = None
+        for attempt in range(len(_TOPIC_DEDUP_RETRY_DELAYS) + 1):
+            if attempt:
+                await asyncio.sleep(_TOPIC_DEDUP_RETRY_DELAYS[attempt - 1])
+            try:
+                response = await ai_client.complete(
+                    system=TOPIC_DEDUP_SYSTEM,
+                    user=TOPIC_DEDUP_USER.format(items=items_text),
+                )
+            except AIProviderUnavailableError:
+                raise
+            except Exception as e:
+                last_error = e
+                continue
             result = parse_json_response(response)
-            if result is None:
-                if log:
-                    self.console.print("[yellow]  dedup: could not parse AI response, skipping[/yellow]")
-                return items
-
+            if not isinstance(result, dict):
+                last_error = ValueError("could not parse AI response")
+                continue
             duplicate_groups = result.get("duplicates", [])
-        except AIProviderUnavailableError:
-            raise
-        except Exception as e:
+            break
+
+        if duplicate_groups is None:
             if log:
-                self.console.print(f"[yellow]  dedup: AI call failed ({e}), skipping[/yellow]")
+                self.console.print(
+                    f"[yellow]  dedup: AI call failed after retries ({last_error}), skipping[/yellow]"
+                )
             return items
 
         if not duplicate_groups:
             return items
 
         def score_of(idx: int) -> float:
-            analysis = items[idx].processing.analysis if items[idx].processing else None
-            return analysis.score if analysis and analysis.score is not None else float("-inf")
+            return self._analysis_score(items[idx])
 
         # Keep valid indices only; groups that share an item describe one topic
         if not isinstance(duplicate_groups, list):
@@ -752,28 +904,13 @@ class HorizonOrchestrator:
             for dup_idx in members:
                 if dup_idx == primary_idx:
                     continue
-                dup = items[dup_idx]
-                # Merge the duplicate's source text before the primary's community
-                # comments so later stages still read it as source content
-                primary_parts = split_content(primary.content)
-                dup_parts = split_content(dup.content)
-                header = f"--- From {dup.source_type.value} ---"
-                main = primary_parts.main
-                if dup_parts.main and dup_parts.main not in main:
-                    main = f"{main}\n\n{header}\n{dup_parts.main}" if main else f"{header}\n{dup_parts.main}"
-                comments = primary_parts.comments
-                if dup_parts.comments and dup_parts.comments not in comments:
-                    labeled = f"{header}\n{dup_parts.comments}"
-                    comments = f"{comments}\n\n{labeled}" if comments else labeled
-                merged = main
-                if comments:
-                    merged = f"{main}\n\n{COMMENTS_MARKER}\n{comments}"
-                primary.content = merged or primary.content
-                if log:
-                    self.console.print(
-                        f"   [dim]dedup: keep [{primary_idx}] {primary.title}[/dim]\n"
-                        f"   [dim]       drop [{dup_idx}] {dup.title}[/dim]"
-                    )
+                self._merge_duplicate_into(
+                    primary,
+                    items[dup_idx],
+                    primary_idx=primary_idx,
+                    dup_idx=dup_idx,
+                    log=log,
+                )
                 drop_indices.add(dup_idx)
 
         return [item for i, item in enumerate(items) if i not in drop_indices]
@@ -809,23 +946,35 @@ class HorizonOrchestrator:
 
         deduped_items = threshold_items
         if topic_dedup and deduped_items:
-            profile_groups: Dict[str, List[ContentItem]] = defaultdict(list)
-            for item in deduped_items:
-                profile_id = (
+            def profile_of(item: ContentItem) -> str:
+                return (
                     item.processing.classification.profile
                     if item.processing
                     else self.profiles.default_profile
                 )
-                profile_groups[profile_id].append(item)
-            deduped_items = []
-            for profile_id, profile_items in profile_groups.items():
-                settings = self.config.processing.profile_settings.get(profile_id)
-                if settings is None or settings.topic_dedup:
-                    deduped_items.extend(
-                        await self.merge_topic_duplicates(profile_items, log=log)
-                    )
-                else:
-                    deduped_items.extend(profile_items)
+
+            def dedup_enabled(item: ContentItem) -> bool:
+                settings = self.config.processing.profile_settings.get(
+                    profile_of(item)
+                )
+                return settings is None or settings.topic_dedup
+
+            # Deterministic exact-duplicate merge first, across profile
+            # routes: same URL/title is the same item no matter which
+            # source or candidate profile it arrived through. Profiles
+            # that opted out of topic dedup are left untouched.
+            eligible = [item for item in deduped_items if dedup_enabled(item)]
+            exempt = [item for item in deduped_items if not dedup_enabled(item)]
+            eligible = self.merge_exact_duplicates(eligible, log=log)
+
+            profile_groups: Dict[str, List[ContentItem]] = defaultdict(list)
+            for item in eligible:
+                profile_groups[profile_of(item)].append(item)
+            deduped_items = list(exempt)
+            for profile_items in profile_groups.values():
+                deduped_items.extend(
+                    await self.merge_topic_duplicates(profile_items, log=log)
+                )
             deduped_items.sort(
                 key=lambda item: (
                     item.processing.analysis.score
