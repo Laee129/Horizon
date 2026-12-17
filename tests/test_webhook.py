@@ -1889,3 +1889,180 @@ class TestSkipConsoleOutput:
         assert mock_console.print.call_count >= 1
         printed = " ".join(str(c) for c in mock_console.print.call_args_list)
         assert "not set" in printed.lower() or "empty" in printed.lower()
+
+
+# ── Rate-limit spacing, 429 retry, score-first ordering ──
+
+
+def _make_notifier(**kwargs):
+    # httpx.AsyncClient() reads proxy env vars; a malformed local proxy
+    # would fail client construction before the mocked send runs.
+    for key in list(os.environ):
+        if "proxy" in key.lower():
+            del os.environ[key]
+    os.environ[_TEST_URL_ENV] = _TEST_URL
+    config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV, **kwargs)
+    return WebhookNotifier(config)
+
+
+def _tg_429(retry_after=7):
+    return httpx.Response(
+        429,
+        json={
+            "ok": False,
+            "error_code": 429,
+            "description": "Too Many Requests: retry after %d" % retry_after,
+            "parameters": {"retry_after": retry_after},
+        },
+    )
+
+
+class TestWebhookRetryAndSpacing:
+    def test_429_with_retry_after_retries_then_succeeds(self):
+        notifier = _make_notifier(request_body={"text": "hi"})
+        responses = [_tg_429(7), httpx.Response(200, json={"ok": True})]
+        with patch(
+            "src.services.webhook.safe_request",
+            new_callable=AsyncMock,
+            side_effect=responses,
+        ) as mock_send, patch(
+            "src.services.webhook.asyncio.sleep", new_callable=AsyncMock
+        ) as mock_sleep:
+            result = _run_async(notifier.notify({"date": "2026-12-17"}))
+        assert result.sent
+        assert mock_send.call_count == 2
+        mock_sleep.assert_called_once_with(7.0)
+        del os.environ[_TEST_URL_ENV]
+
+    def test_429_without_retry_after_uses_backoff_and_caps(self):
+        notifier = _make_notifier(request_body={"text": "hi"})
+        responses = [
+            httpx.Response(429, text="slow down"),
+            httpx.Response(200, json={"ok": True}),
+        ]
+        with patch(
+            "src.services.webhook.safe_request",
+            new_callable=AsyncMock,
+            side_effect=responses,
+        ), patch(
+            "src.services.webhook.asyncio.sleep", new_callable=AsyncMock
+        ) as mock_sleep:
+            result = _run_async(notifier.notify({"date": "2026-12-17"}))
+        assert result.sent
+        mock_sleep.assert_called_once_with(5.0)
+        del os.environ[_TEST_URL_ENV]
+
+    def test_429_retry_after_is_capped(self):
+        notifier = _make_notifier(request_body={"text": "hi"})
+        responses = [_tg_429(3600), httpx.Response(200, json={"ok": True})]
+        with patch(
+            "src.services.webhook.safe_request",
+            new_callable=AsyncMock,
+            side_effect=responses,
+        ), patch(
+            "src.services.webhook.asyncio.sleep", new_callable=AsyncMock
+        ) as mock_sleep:
+            result = _run_async(notifier.notify({"date": "2026-12-17"}))
+        assert result.sent
+        mock_sleep.assert_called_once_with(60.0)
+        del os.environ[_TEST_URL_ENV]
+
+    def test_429_retries_exhausted_counts_as_failure(self):
+        notifier = _make_notifier(request_body={"text": "hi"})
+        with patch(
+            "src.services.webhook.safe_request",
+            new_callable=AsyncMock,
+            side_effect=[_tg_429(1)] * 10,
+        ) as mock_send, patch(
+            "src.services.webhook.asyncio.sleep", new_callable=AsyncMock
+        ):
+            result = _run_async(notifier.notify({"date": "2026-12-17"}))
+        assert not result.sent
+        assert result.status_code == 429
+        # 1 initial attempt + 3 retries
+        assert mock_send.call_count == 4
+        del os.environ[_TEST_URL_ENV]
+
+    def test_non_429_client_error_is_not_retried(self):
+        notifier = _make_notifier(request_body={"text": "hi"})
+        with patch(
+            "src.services.webhook.safe_request",
+            new_callable=AsyncMock,
+            side_effect=[httpx.Response(400, text="bad request")],
+        ) as mock_send, patch(
+            "src.services.webhook.asyncio.sleep", new_callable=AsyncMock
+        ) as mock_sleep:
+            result = _run_async(notifier.notify({"date": "2026-12-17"}))
+        assert not result.sent
+        assert mock_send.call_count == 1
+        mock_sleep.assert_not_called()
+        del os.environ[_TEST_URL_ENV]
+
+    def test_5xx_is_retried(self):
+        notifier = _make_notifier(request_body={"text": "hi"})
+        responses = [
+            httpx.Response(503, text="unavailable"),
+            httpx.Response(200, json={"ok": True}),
+        ]
+        with patch(
+            "src.services.webhook.safe_request",
+            new_callable=AsyncMock,
+            side_effect=responses,
+        ) as mock_send, patch(
+            "src.services.webhook.asyncio.sleep", new_callable=AsyncMock
+        ):
+            result = _run_async(notifier.notify({"date": "2026-12-17"}))
+        assert result.sent
+        assert mock_send.call_count == 2
+        del os.environ[_TEST_URL_ENV]
+
+    def test_send_daily_summary_spaces_messages(self):
+        notifier = _make_notifier(delivery="summary_and_items")
+        items = [
+            _make_item(title="Item A", url="https://example.com/a"),
+            _make_item(title="Item B", url="https://example.com/b"),
+        ]
+        ok = MagicMock(sent=True)
+        with patch.object(
+            notifier, "notify", new_callable=AsyncMock, return_value=ok
+        ) as mock_notify, patch(
+            "src.services.webhook.asyncio.sleep", new_callable=AsyncMock
+        ) as mock_sleep:
+            _run_async(
+                notifier.send_daily_summary(
+                    summary="# Full summary",
+                    important_items=items,
+                    all_items_count=20,
+                    date="2026-12-17",
+                    lang="en",
+                    summarizer=DailySummarizer(),
+                )
+            )
+        # overview + 2 items = 3 sends, 2 gaps between them
+        assert mock_notify.call_count == 3
+        assert mock_sleep.call_count == 2
+        for call in mock_sleep.call_args_list:
+            assert call[0][0] == 3.0
+        del os.environ[_TEST_URL_ENV]
+
+    def test_items_sorted_by_score_desc_overview_first(self):
+        notifier = _make_notifier(delivery="summary_and_items")
+        items = [
+            _make_item(title="Low", url="https://example.com/low", score=7.0),
+            _make_item(title="Top A", url="https://example.com/top-a", score=9.0),
+            _make_item(title="Mid", url="https://example.com/mid", score=8.0),
+            _make_item(title="Top B", url="https://example.com/top-b", score=9.0),
+        ]
+        messages = notifier.build_daily_summary_messages(
+            summary="# Full summary",
+            important_items=items,
+            all_items_count=20,
+            date="2026-12-17",
+            lang="en",
+            summarizer=DailySummarizer(),
+        )
+        assert messages[0]["message_kind"] == "overview"
+        titles = [m["item_title"] for m in messages[1:]]
+        # 9.0 items first, equal scores keep original relative order
+        assert titles == ["Top A", "Top B", "Mid", "Low"]
+        del os.environ[_TEST_URL_ENV]

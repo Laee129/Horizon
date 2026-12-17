@@ -1,5 +1,6 @@
 """Webhook notification service for Horizon."""
 
+import asyncio
 import json
 import logging
 import os
@@ -20,6 +21,48 @@ from ..ai.summarizer import DailySummarizer
 from ..url_security import UnsafeURLError, safe_request, validate_http_url
 
 logger = logging.getLogger(__name__)
+
+# Telegram allows roughly 20 messages/minute to the same channel; bursting
+# 30 messages at once gets the tail rejected with HTTP 429. Spacing sends
+# by ~3s keeps a 30-message briefing under that rate, and the 429 retry
+# below covers any remaining throttling.
+SEND_INTERVAL_SEC = 3.0
+MAX_RETRIES = 3
+RETRY_WAIT_CAP_SEC = 60.0
+RETRY_BACKOFF_BASE_SEC = 5.0
+
+
+def _retry_after_seconds(response: httpx.Response) -> Optional[float]:
+    """Extract a server-provided retry delay, if any.
+
+    Telegram returns ``{"parameters": {"retry_after": <seconds>}}`` in the
+    429 body; other platforms may send a ``Retry-After`` header.
+    """
+    try:
+        data = json.loads(response.text)
+    except (json.JSONDecodeError, ValueError):
+        data = None
+    if isinstance(data, dict):
+        params = data.get("parameters")
+        if isinstance(params, dict):
+            value = params.get("retry_after")
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return float(value)
+    header = response.headers.get("retry-after")
+    if header:
+        try:
+            return float(header)
+        except ValueError:
+            return None
+    return None
+
+
+def _score_value(message: dict[str, Any]) -> float:
+    """Numeric item score for ordering; missing scores sort last."""
+    score = message.get("item_score")
+    if isinstance(score, (int, float)) and not isinstance(score, bool):
+        return float(score)
+    return float("-inf")
 
 
 class WebhookDeliveryStatus(str, Enum):
@@ -551,6 +594,12 @@ class WebhookNotifier:
                         }
                     )
 
+            # Send highest-scored items first so throttling or a cut-off
+            # tail never drops the best items (the briefing itself stays
+            # grouped by category; only webhook order changes). The sort
+            # is stable, so equal scores keep their original order.
+            item_messages.sort(key=_score_value, reverse=True)
+
             if getattr(self.config, "overview_position", "first") == "last":
                 return list(reversed(item_messages)) + [overview_message]
 
@@ -604,18 +653,44 @@ class WebhookNotifier:
 
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
-                if body_content is None:
-                    response = await safe_request(
-                        client, "GET", request_url, headers=headers
+                for attempt in range(MAX_RETRIES + 1):
+                    if body_content is None:
+                        response = await safe_request(
+                            client, "GET", request_url, headers=headers
+                        )
+                    else:
+                        response = await safe_request(
+                            client,
+                            "POST",
+                            request_url,
+                            content=body_content.encode("utf-8"),
+                            headers=headers,
+                        )
+
+                    # Retry throttling (429) and transient server errors
+                    # (5xx) only: other 4xx will fail identically, and
+                    # network errors are not retried because the request
+                    # may already have been delivered.
+                    retryable = response.status_code == 429 or (
+                        500 <= response.status_code < 600
                     )
-                else:
-                    response = await safe_request(
-                        client,
-                        "POST",
-                        request_url,
-                        content=body_content.encode("utf-8"),
-                        headers=headers,
+                    if not retryable or attempt >= MAX_RETRIES:
+                        break
+
+                    wait = _retry_after_seconds(response)
+                    if wait is None or wait <= 0:
+                        wait = RETRY_BACKOFF_BASE_SEC * (2**attempt)
+                    wait = min(wait, RETRY_WAIT_CAP_SEC)
+                    logger.warning(
+                        "Webhook throttled/transient failure: URL=%s, "
+                        "status=%d, retry %d/%d in %.1fs",
+                        safe_url,
+                        response.status_code,
+                        attempt + 1,
+                        MAX_RETRIES,
+                        wait,
                     )
+                    await asyncio.sleep(wait)
 
             return self._handle_response_status(response, safe_url)
 
@@ -813,8 +888,25 @@ class WebhookNotifier:
         self.console.print(
             f"{self.icons['webhook']} Sending {lang.upper()} webhook notification..."
         )
-        for message in messages:
-            await self.notify(message)
+        failures = 0
+        for index, message in enumerate(messages):
+            if index:
+                # Space sends out so a long briefing stays under the
+                # platform's per-channel rate limit (see SEND_INTERVAL_SEC).
+                await asyncio.sleep(SEND_INTERVAL_SEC)
+            result = await self.notify(message)
+            if not result.sent:
+                failures += 1
+        if failures:
+            logger.error(
+                "Webhook daily summary: %d/%d messages failed to send",
+                failures,
+                len(messages),
+            )
+            self.console.print(
+                f"[red]Webhook: {failures}/{len(messages)} messages "
+                f"failed to send[/red]"
+            )
 
     async def send_failure(
         self,
